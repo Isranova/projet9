@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Projet 9 – Supervision &amp; IA Carrefours Coordonnés</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; margin: 14px; background: #0f172a; color: #e2e8f0; }
+    h1 { margin: 0 0 12px; color: #38bdf8; font-size: 20px; }
+    h2 { margin: 0 0 10px; color: #38bdf8; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; }
+    input, button { padding: 6px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; font-size: 13px; }
+    button { background: #0284c7; border: none; cursor: pointer; font-weight: 600; margin-right: 4px; }
+    button:hover { background: #0369a1; }
+    button:disabled { background: #475569; cursor: not-allowed; }
+    .btn-danger { background: #b91c1c; } .btn-danger:hover { background: #991b1b; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .on { background: #16a34a; } .off { background: #dc2626; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .info { font-size: 13px; line-height: 1.5; margin-bottom: 8px; }
+    canvas.plan { width: 100%; max-width: 300px; height: 190px; display: block; margin: 0 auto; background: #0b1220; border-radius: 8px; }
+    canvas.onde { width: 100%; height: 210px; display: block; background: #0b1220; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid #334155; padding: 7px 6px; text-align: center; }
+    th { color: #94a3b8; font-weight: 600; }
+    textarea { width: 100%; height: 155px; background: #020617; color: #4ade80; font-family: monospace; font-size: 11px; border-radius: 6px; padding: 8px; }
+    .muted { color: #94a3b8; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Projet 9 – Carrefours à feux adaptatifs coordonnés (Supervision &amp; IA)</h1>
+
+  <div class="card row" style="margin-bottom:12px;">
+    <strong>EMQX (WSS 8084) :</strong>
+    <input id="host" value="o522a72f.aka.us-east-1.emqxsl.com" size="32" />
+    <input id="user" value="affichage" placeholder="username" size="12" />
+    <input id="pass" type="password" placeholder="mot de passe" size="14" />
+    <button onclick="connecter()">Connecter</button>
+    <span id="statut" class="badge off">Déconnecté</span>
+    <span style="margin-left:auto; display:flex; gap:4px; flex-wrap:wrap; align-items:center;">
+      N3 : <span id="n3-on" class="badge off">offline</span> |
+      CSV : <strong id="nb-ech">0</strong> / 5000
+      <button onclick="exporterCSV()">Exporter CSV</button>
+      <input type="file" id="csvInput" accept=".csv" style="display:none;" onchange="importerCSV(event)" />
+      <button onclick="document.getElementById('csvInput').click()">Importer CSV</button>
+      <button id="btn-train" onclick="entrainerIA()">Entraîner IA</button>
+      <button class="btn-danger" onclick="viderCollecte()">Vider</button>
+    </span>
+  </div>
+
+  <!-- 1. Plan animé des deux carrefours + files -->
+  <div class="grid-2">
+    <div class="card">
+      <h2>N1 – Carrefour 1 (Référence onde verte) <span id="n1-on" class="badge off">offline</span></h2>
+      <div id="n1-info" class="info muted">En attente de données...</div>
+      <canvas id="planN1" class="plan" width="300" height="190"></canvas>
+    </div>
+    <div class="card">
+      <h2>N2 – Carrefour 2 (Coordonné) <span id="n2-on" class="badge off">offline</span></h2>
+      <div id="n2-info" class="info muted">En attente de données...</div>
+      <canvas id="planN2" class="plan" width="300" height="190"></canvas>
+    </div>
+  </div>
+
+  <!-- 2. Diagramme espace-temps de l'onde verte + 3. Flux réels vs prédits -->
+  <div class="grid-2">
+    <div class="card">
+      <h2>Diagramme espace-temps de l'onde verte (N1 &rarr; N2) <span class="muted">Vert / Orange / Rouge avenue</span></h2>
+      <canvas id="ondeCanvas" class="onde" width="540" height="210"></canvas>
+    </div>
+    <div class="card">
+      <h2>Flux réels vs prédits (N1 &amp; N2) <span id="err-recente" class="muted">Erreur récente : --</span></h2>
+      <canvas id="chartFlux" height="145"></canvas>
+    </div>
+  </div>
+
+  <!-- 4. Comparaison des 3 stratégies + 5. Entraînement TF.js -->
+  <div class="grid-2">
+    <div class="card">
+      <h2>Comparaison des stratégies (même scénario)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Stratégie</th>
+            <th>Échantillons</th>
+            <th>File moy. (véh/app)</th>
+            <th>File max observée</th>
+            <th>Retard moy. estimé (s/véh)</th>
+          </tr>
+        </thead>
+        <tbody id="tbody-strat"></tbody>
+      </table>
+      <p class="muted" style="margin:8px 0 0;">
+        Changez le plan depuis N3 (<code>fixe</code> / <code>actionne</code> / <code>ia</code>) sur un même scénario pour comparer les 3 lignes.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>Entraînement TensorFlow.js &rarr; <code>modele.h</code></h2>
+      <div id="ia-metrics" class="info muted">Collectez ou importez votre CSV puis cliquez sur « Entraîner IA ».</div>
+      <textarea id="out-modele" readonly placeholder="Les constantes C++ à coller dans modele.h apparaîtront ici..."></textarea>
+    </div>
+  </div>
+
+<script>
+const PREFIXE = "unh/groupe/projet9/";
+let client = null;
+let dataset = JSON.parse(localStorage.getItem("projet9_dataset") || "[]");
+document.getElementById("nb-ech").textContent = dataset.length;
+
+const etatCar = {
+  n1: { etat: "E0", phase: "transition", mode: "-", plan: "actionne", pietonsA: 0, pietonsB: 0, preemption: "-", degrade: 1, files: { E:0, O:0, N:0, S:0 }, dernierPred: null, errList: [] },
+  n2: { etat: "E0", phase: "transition", mode: "-", plan: "actionne", pietonsA: 0, pietonsB: 0, preemption: "-", degrade: 1, decalage: 6, files: { E:0, O:0, N:0, S:0 }, dernierPred: null, errList: [] }
+};
+
+const statsPlan = {
+  fixe:     { n: 0, sumFile: 0, maxFile: 0, sumFlux: 0 },
+  actionne: { n: 0, sumFile: 0, maxFile: 0, sumFlux: 0 },
+  ia:       { n: 0, sumFile: 0, maxFile: 0, sumFlux: 0 }
+};
+
+const ondeHist = [];
+const topsSynchro = [];
+
+const chart = new Chart(document.getElementById("chartFlux").getContext("2d"), {
+  type: "line",
+  data: { labels: [], datasets: [
+    { label: "N1 Réel (E+O)", data: [], borderColor: "#22c55e", tension: 0.2 },
+    { label: "N1 Prédit +5m", data: [], borderColor: "#86efac", borderDash: [5,5], tension: 0.2, spanGaps: true },
+    { label: "N2 Réel (E+O)", data: [], borderColor: "#38bdf8", tension: 0.2 },
+    { label: "N2 Prédit +5m", data: [], borderColor: "#f59e0b", borderDash: [5,5], tension: 0.2, spanGaps: true }
+  ]},
+  options: { animation: false, scales: { y: { beginAtZero: true } } }
+});
+
+function couleurAv(c) {
+  if (c.mode.includes("tout rouge")) return "#ef4444";
+  if (c.mode.includes("orange")) return (Math.floor(Date.now()/500)%2) ? "#f59e0b" : "#334155";
+  if (c.etat === "E1") return "#22c55e";
+  if (c.etat === "E2") return "#f59e0b";
+  return "#ef4444";
+}
+function couleurRu(c) {
+  if (c.mode.includes("tout rouge")) return "#ef4444";
+  if (c.mode.includes("orange")) return (Math.floor(Date.now()/500)%2) ? "#f59e0b" : "#334155";
+  if (c.etat === "E4") return "#22c55e";
+  if (c.etat === "E5") return "#f59e0b";
+  return "#ef4444";
+}
+
+function dessinerCarrefour(canvasId, id) {
+  const cv = document.getElementById(canvasId);
+  const g = cv.getContext("2d");
+  const c = etatCar[id];
+  const W = cv.width, H = cv.height, cx = W/2, cy = H/2;
+  g.clearRect(0, 0, W, H);
+
+  g.fillStyle = "#1e293b";
+  g.fillRect(0, cy - 28, W, 56);
+  g.fillRect(cx - 28, 0, 56, H);
+  g.strokeStyle = "#475569"; g.setLineDash([6, 6]);
+  g.beginPath(); g.moveTo(0, cy); g.lineTo(W, cy); g.moveTo(cx, 0); g.lineTo(cx, H); g.stroke();
+  g.setLineDash([]);
+
+  const colAv = couleurAv(c), colRu = couleurRu(c);
+  const feu = (x, y, col) => { g.fillStyle = col; g.beginPath(); g.arc(x, y, 8, 0, Math.PI*2); g.fill(); };
+  feu(cx - 42, cy - 16, colAv); feu(cx + 42, cy + 16, colAv);
+  feu(cx + 16, cy - 42, colRu); feu(cx - 16, cy + 42, colRu);
+
+  g.fillStyle = c.pietonsA ? "#22c55e" : "#ef4444";
+  g.fillRect(cx - 38, cy + 32, 10, 10);
+  g.fillStyle = c.pietonsB ? "#22c55e" : "#ef4444";
+  g.fillRect(cx + 30, cy - 42, 10, 10);
+
+  g.fillStyle = "#f8fafc"; g.font = "bold 12px system-ui"; g.textAlign = "center";
+  g.fillText(`O: ${c.files.O} véh`, 46, cy - 34);
+  g.fillText(`E: ${c.files.E} véh`, W - 46, cy + 44);
+  g.fillText(`N: ${c.files.N}`, cx + 48, 22);
+  g.fillText(`S: ${c.files.S}`, cx - 48, H - 12);
+}
+
+function dessinerOndeVerte() {
+  const cv = document.getElementById("ondeCanvas");
+  const g = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+
+  const now = Date.now();
+  const fenetre = 60000;
+  ondeHist.push({ t: now, c1: couleurAv(etatCar.n1), c2: couleurAv(etatCar.n2) });
+  while (ondeHist.length > 0 && now - ondeHist[0].t > fenetre) ondeHist.shift();
+  while (topsSynchro.length > 0 && now - topsSynchro[0] > fenetre) topsSynchro.shift();
+
+  const xOf = t => 55 + ((t - (now - fenetre)) / fenetre) * (W - 70);
+  const yN1 = 145, yN2 = 55;
+
+  g.fillStyle = "#94a3b8"; g.font = "12px system-ui";
+  g.fillText("N2 (AV)", 8, yN2 + 4);
+  g.fillText("N1 (AV)", 8, yN1 + 4);
+  g.fillText("-60s", 55, H - 10);
+  g.fillText("Maintenant", W - 70, H - 10);
+
+  for (let i = 1; i < ondeHist.length; i++) {
+    const x0 = xOf(ondeHist[i-1].t), x1 = xOf(ondeHist[i].t);
+    const w = Math.max(2, x1 - x0);
+    g.fillStyle = ondeHist[i].c1; g.fillRect(x0, yN1 - 12, w, 24);
+    g.fillStyle = ondeHist[i].c2; g.fillRect(x0, yN2 - 12, w, 24);
+  }
+  g.strokeStyle = "#38bdf8"; g.lineWidth = 2; g.setLineDash([4, 3]);
+  for (const tTop of topsSynchro) {
+    const xStart = xOf(tTop);
+    const xEnd = xOf(tTop + (etatCar.n2.decalage || 6) * 1000);
+    g.beginPath(); g.moveTo(xStart, yN1 - 12); g.lineTo(xEnd, yN2 + 12); g.stroke();
+  }
+  g.setLineDash([]);
+}
+
+function majTableauStrategies() {
+  const tb = document.getElementById("tbody-strat");
+  tb.innerHTML = ["fixe", "actionne", "ia"].map(p => {
+    const s = statsPlan[p];
+    const moyF = s.n ? (s.sumFile / s.n).toFixed(2) : "-";
+    const moyFlux = s.n ? (s.sumFlux / s.n) : 0;
+    const retard = (s.n && moyFlux > 0.05) ? ((s.sumFile / s.n) / moyFlux * 60).toFixed(1) : "-";
+    return `<tr><td><b>${p}</b></td><td>${s.n}</td><td>${moyF}</td><td>${s.maxFile}</td><td>${retard}</td></tr>`;
+  }).join("");
+}
+
+setInterval(() => {
+  dessinerCarrefour("planN1", "n1");
+  dessinerCarrefour("planN2", "n2");
+  dessinerOndeVerte();
+}, 250);
+majTableauStrategies();
+
+function connecter() {
+  if (client) client.end(true);
+  const host = document.getElementById("host").value.trim();
+  const username = document.getElementById("user").value.trim();
+  const password = document.getElementById("pass").value;
+  client = mqtt.connect(`wss://${host}:8084/mqtt`, {
+    username, password,
+    clientId: "dash-" + Math.random().toString(16).slice(2, 8)
+  });
+
+  client.on("connect", () => {
+    document.getElementById("statut").textContent = "Connecté";
+    document.getElementById("statut").className = "badge on";
+    client.subscribe(PREFIXE + "#");
+  });
+  client.on("close", () => {
+    document.getElementById("statut").textContent = "Déconnecté";
+    document.getElementById("statut").className = "badge off";
+  });
+
+  client.on("message", (topic, payload) => {
+    const t = topic.replace(PREFIXE, "");
+    const msg = payload.toString();
+
+    if (t.endsWith("/online")) {
+      const id = t.includes("n1") ? "n1-on" : t.includes("n2") ? "n2-on" : "n3-on";
+      const el = document.getElementById(id);
+      if (el) { el.textContent = msg; el.className = "badge " + (msg === "online" ? "on" : "off"); }
+      return;
+    }
+    if (t === "carrefour/n1/synchro") {
+      topsSynchro.push(Date.now());
+      return;
+    }
+    try {
+      const d = JSON.parse(msg);
+      if (t === "carrefour/n1/phase" || t === "carrefour/n2/phase") {
+        const id = t.includes("n1") ? "n1" : "n2";
+        Object.assign(etatCar[id], d);
+        document.getElementById(id + "-info").innerHTML =
+          `État: <b>${d.etat}</b> (${d.phase}) | Mode: <b>${d.mode}</b> | Plan: <b>${d.plan}</b><br>` +
+          `Piétons A/B: ${d.pietonsA}/${d.pietonsB} | Urgence: ${d.preemption} | Dégradé: ${d.degrade}` +
+          (d.decalage !== undefined ? ` | Décalage: <b>${d.decalage}s</b>` : "");
+      }
+      if (t === "carrefour/n1/files" || t === "carrefour/n2/files") {
+        const id = t.includes("n1") ? "n1" : "n2";
+        etatCar[id].files = { E: d.E, O: d.O, N: d.N, S: d.S };
+        const p = etatCar[id].plan || "actionne";
+        if (statsPlan[p]) {
+          const avg = (d.E + d.O + d.N + d.S) / 4;
+          const mx = Math.max(d.maxE || 0, d.maxO || 0, d.maxN || 0, d.maxS || 0, d.E, d.O, d.N, d.S);
+          statsPlan[p].n++;
+          statsPlan[p].sumFile += avg;
+          if (mx > statsPlan[p].maxFile) statsPlan[p].maxFile = mx;
+          majTableauStrategies();
+        }
+      }
+      if (t === "carrefour/n1/comptages" || t === "carrefour/n2/comptages") {
+        const id = t.includes("n1") ? "n1" : "n2";
+        const [hh, mm] = d.heure.split(":").map(Number);
+        dataset.push({ carrefour: id, heure: d.heure, minute: hh * 60 + mm, E: d.E, O: d.O, N: d.N, S: d.S, plan: d.plan });
+        document.getElementById("nb-ech").textContent = dataset.length;
+        if (dataset.length % 5 === 0) {
+          try { localStorage.setItem("projet9_dataset", JSON.stringify(dataset)); } catch (e) {}
+        }
+        if (statsPlan[d.plan]) {
+          statsPlan[d.plan].sumFlux += (d.E + d.O + d.N + d.S) / 4 / 5;
+        }
+        const fluxEO = Number(((d.E + d.O) / 5).toFixed(2));
+        if (etatCar[id].dernierPred !== null) {
+          etatCar[id].errList.push(Math.abs(fluxEO - etatCar[id].dernierPred));
+          if (etatCar[id].errList.length > 20) etatCar[id].errList.shift();
+          const e1 = etatCar.n1.errList.length ? (etatCar.n1.errList.reduce((a,b)=>a+b,0)/etatCar.n1.errList.length).toFixed(2) : "--";
+          const e2 = etatCar.n2.errList.length ? (etatCar.n2.errList.reduce((a,b)=>a+b,0)/etatCar.n2.errList.length).toFixed(2) : "--";
+          document.getElementById("err-recente").textContent = `Erreur récente (MAE) N1: ${e1} | N2: ${e2}`;
+        }
+        if (id === "n2") {
+          chart.data.labels.push(d.heure);
+          chart.data.datasets[2].data.push(fluxEO);
+          chart.data.datasets[3].data.push(etatCar.n2.dernierPred);
+        } else {
+          chart.data.datasets[0].data.push(fluxEO);
+          chart.data.datasets[1].data.push(etatCar.n1.dernierPred);
+        }
+        while (chart.data.labels.length > 25) chart.data.labels.shift();
+        chart.data.datasets.forEach(s => { while (s.data.length > 25) s.data.shift(); });
+        chart.update();
+      }
+      if (t === "ia/flux") {
+        const id = d.carrefour;
+        if (etatCar[id]) {
+          const predEO = Number((d.p5[0] + d.p5[1]).toFixed(2));
+          etatCar[id].dernierPred = predEO;
+          const dsPred = (id === "n1") ? 1 : 3;
+          const arr = chart.data.datasets[dsPred].data;
+          if (arr.length > 0 && arr[arr.length - 1] === null) {
+            arr[arr.length - 1] = predEO;
+            chart.update();
+          }
+        }
+      }
+    } catch (e) {}
+  });
+}
+
+function exporterCSV() {
+  try { localStorage.setItem("projet9_dataset", JSON.stringify(dataset)); } catch (e) {}
+  const entete = "carrefour,heure,minute,E,O,N,S,plan\n";
+  const lignes = dataset.map(r => `${r.carrefour},${r.heure},${r.minute},${r.E},${r.O},${r.N},${r.S},${r.plan}`).join("\n");
+  const blob = new Blob([entete + lignes], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "projet9_donnees.csv";
+  a.click();
+}
+
+function importerCSV(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    const lignes = e.target.result.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (lignes.length < 2) return alert("Fichier CSV vide.");
+    const sep = lignes[0].includes(";") ? ";" : ",";
+    const nouveaux = [];
+    for (let i = 1; i < lignes.length; i++) {
+      const p = lignes[i].split(sep);
+      if (p.length < 7) continue;
+      const carrefour = p[0].trim();
+      const heure = p[1].trim();
+      let minute = Number(p[2]);
+      if (!Number.isFinite(minute) && heure.includes(":")) {
+        const [hh, mm] = heure.split(":").map(Number);
+        minute = hh * 60 + mm;
+      }
+      const E = Number(p[3]), O = Number(p[4]), N = Number(p[5]), S = Number(p[6]);
+      const plan = (p[7] || "actionne").trim();
+      if ([minute, E, O, N, S].every(Number.isFinite)) {
+        nouveaux.push({ carrefour, heure, minute, E, O, N, S, plan });
+      }
+    }
+    dataset = nouveaux;
+    try { localStorage.setItem("projet9_dataset", JSON.stringify(dataset)); } catch (err) {}
+    document.getElementById("nb-ech").textContent = dataset.length;
+    document.getElementById("ia-metrics").innerHTML =
+      `CSV importé : <b>${dataset.length}</b> échantillons prêts. Cliquez sur « Entraîner IA ».`;
+  };
+  reader.readAsText(file, "UTF-8");
+  event.target.value = "";
+}
+
+function viderCollecte() {
+  if (!confirm("Effacer les échantillons enregistrés ?")) return;
+  dataset = [];
+  localStorage.removeItem("projet9_dataset");
+  document.getElementById("nb-ech").textContent = 0;
+}
+
+async function entrainerIA() {
+  const metricsEl = document.getElementById("ia-metrics");
+  const btn = document.getElementById("btn-train");
+  if (typeof tf === "undefined") {
+    metricsEl.textContent = "Erreur : TensorFlow.js n'est pas chargé (vérifiez votre connexion Internet).";
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    const X = [], y = [], yRef = [];
+    for (const id of ["n1", "n2"]) {
+      const rows = dataset.filter(r => r.carrefour === id);
+      for (let i = 0; i < rows.length - 3; i++) {
+        const cur = rows[i];
+        if (![cur.minute, cur.E, cur.O, cur.N, cur.S].every(Number.isFinite)) continue;
+        const fCur = [cur.E / 5, cur.O / 5, cur.N / 5, cur.S / 5];
+        for (const [step, h] of [[1, 5], [3, 15]]) {
+          const nxt = rows[i + step];
+          if (![nxt.E, nxt.O, nxt.N, nxt.S].every(Number.isFinite)) continue;
+          const fNxt = [nxt.E / 5, nxt.O / 5, nxt.N / 5, nxt.S / 5];
+          const angle = 2 * Math.PI * ((cur.minute + h) % 1440) / 1440;
+          for (let app = 0; app < 4; app++) {
+            const opp = app ^ 1, trans = (app < 2) ? 2 : 0;
+            X.push([fCur[app], fCur[opp], fCur[trans], Math.sin(angle), Math.cos(angle), h]);
+            y.push(fNxt[app]);
+            yRef.push(fCur[app]);
+          }
+        }
+      }
+    }
+
+    if (X.length < 40) {
+      metricsEl.textContent = `Pas assez de données valides (${X.length} exemples). Collectez ou importez votre CSV.`;
+      return;
+    }
+
+    metricsEl.textContent = `Préparation de ${X.length} exemples...`;
+    await tf.nextFrame();
+
+    const nTrain = Math.floor(X.length * 0.7), nVal = Math.floor(X.length * 0.85);
+    const Xtrain = X.slice(0, nTrain), ytrain = y.slice(0, nTrain);
+    const Xval = X.slice(nTrain, nVal), yval = y.slice(nTrain, nVal);
+    const Xtest = X.slice(nVal), ytest = y.slice(nVal), refTest = yRef.slice(nVal);
+
+    const moy = Array(6).fill(0), ecart = Array(6).fill(0);
+    Xtrain.forEach(r => r.forEach((v, j) => moy[j] += v / Xtrain.length));
+    Xtrain.forEach(r => r.forEach((v, j) => ecart[j] += (v - moy[j]) ** 2 / Xtrain.length));
+    for (let j = 0; j < 6; j++) ecart[j] = Math.sqrt(ecart[j]) || 1;
+    const norm = arr => arr.map(r => r.map((v, j) => (v - moy[j]) / ecart[j]));
+
+    const modele = tf.sequential();
+    modele.add(tf.layers.dense({ inputShape: [6], units: 12, activation: "relu" }));
+    modele.add(tf.layers.dense({ units: 1 }));
+    modele.compile({ optimizer: tf.train.adam(0.01), loss: "meanSquaredError" });
+
+    const tXtr = tf.tensor2d(norm(Xtrain));
+    const tYtr = tf.tensor2d(ytrain, [ytrain.length, 1]);
+    const tXva = tf.tensor2d(norm(Xval));
+    const tYva = tf.tensor2d(yval, [yval.length, 1]);
+
+    const EPOCHS = 60;
+    await modele.fit(tXtr, tYtr, {
+      epochs: EPOCHS,
+      batchSize: 128,
+      validationData: [tXva, tYva],
+      callbacks: {
+        onEpochEnd: async (ep, logs) => {
+          metricsEl.textContent = `Entraînement sur ${X.length} exemples — Époque ${ep + 1}/${EPOCHS} | loss: ${logs.loss.toFixed(4)} | val: ${logs.val_loss.toFixed(4)}`;
+          await tf.nextFrame();
+        }
+      }
+    });
+
+    const tXte = tf.tensor2d(norm(Xtest));
+    const preds = modele.predict(tXte).dataSync();
+    tXtr.dispose(); tYtr.dispose(); tXva.dispose(); tYva.dispose(); tXte.dispose();
+
+    const maeIA = ytest.reduce((s, v, i) => s + Math.abs(v - preds[i]), 0) / ytest.length;
+    const maeRef = ytest.reduce((s, v, i) => s + Math.abs(v - refTest[i]), 0) / ytest.length;
+    metricsEl.innerHTML =
+      `Exemples: <b>${X.length}</b> | MAE Référence: <b>${maeRef.toFixed(4)}</b> | MAE IA: <b>${maeIA.toFixed(4)}</b>`;
+
+    const [W1, B1, W2, B2] = modele.getWeights().map(t => t.arraySync());
+    modele.dispose();
+
+    document.getElementById("out-modele").value =
+`#define MODELE_DISPONIBLE 1
+const int N_IN = 6, N_H = 12;
+const float X_MOY[N_IN]   = { ${moy.map(v => v.toFixed(5)).join(", ")} };
+const float X_ECART[N_IN] = { ${ecart.map(v => v.toFixed(5)).join(", ")} };
+const float M_W1[N_IN][N_H] = ${JSON.stringify(W1).replace(/\[/g, "{").replace(/\]/g, "}")};
+const float M_B1[N_H]       = { ${B1.map(v => v.toFixed(5)).join(", ")} };
+const float M_W2[N_H]       = { ${W2.flat().map(v => v.toFixed(5)).join(", ")} };
+const float M_B2            = ${B2[0].toFixed(5)}f;
+const float Y_MOY = 0.0f, Y_ECART = 1.0f;`;
+  } catch (err) {
+    metricsEl.textContent = "Erreur pendant l'entraînement : " + err.message;
+    console.error(err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>
